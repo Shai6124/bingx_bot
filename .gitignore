@@ -1,0 +1,5 @@
+.env
+stats.json
+signals.log
+__pycache__/
+*.pyc
