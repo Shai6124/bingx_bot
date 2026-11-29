@@ -5,6 +5,8 @@ import json
 import uuid
 import logging
 import os
+import time
+from collections import deque
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -30,10 +32,28 @@ from aiogram.types import (
 from dotenv import load_dotenv
 
 load_dotenv()
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-USER_ID = int(os.getenv("USER_ID"))
 
-QUICK_THRESHOLD = 0.005                     # 0.5% скачок за минуту
+# --- КОНФИГУРАЦИЯ (читается из .env или переменных окружения платформы) ---
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
+PORT        = int(os.getenv("PORT", "8000"))                       # Порт веб-интерфейса (платформы передают свой)
+DISABLE_WEB = os.getenv("DISABLE_WEB", "").lower() in ("1", "true", "yes")
+WEB_URL     = os.getenv("WEB_URL") or f"http://127.0.0.1:{PORT}"   # Публичный URL: кнопка графика + self-ping
+
+# Валидация конфига: падаем сразу и с понятным сообщением,
+# а не с невнятным traceback'ом на удалённом сервере
+if not TELEGRAM_TOKEN:
+    raise SystemExit("Ошибка запуска: не задан TELEGRAM_TOKEN (.env или переменные окружения)")
+if not os.getenv("USER_ID"):
+    raise SystemExit("Ошибка запуска: не задан USER_ID (ваш Telegram ID)")
+try:
+    USER_ID = int(os.getenv("USER_ID"))
+except ValueError:
+    raise SystemExit("Ошибка запуска: USER_ID должен быть числом (ваш Telegram ID)")
+
+QUICK_THRESHOLD = 0.005                     # Скачок цены за окно детектора
+PUMP_WINDOW_SEC = 60                        # Окно пампа: сравнение с ценой N секунд назад
+PRICE_HISTORY_TTL_SEC = 180                 # Сколько истории цен хранить (>= окна)
+TRIGGER_COOLDOWN_SEC = 60                   # Пауза между запусками анализа одного символа
 MIN_VOLUME_USDT = 2_000_000                 # Минимальный объем за 24ч
 CONCURRENCY     = 2                         # Лимит одновременных анализов
 
@@ -49,8 +69,6 @@ BINGX_WS_URL = "wss://open-api-swap.bingx.com/swap-market"
 BINGX_BASE   = "https://open-api.bingx.com"
 STATS_FILE   = "stats.json"                 # Файл для сохранения статистики
 
-# URL для веб-интерфейса
-WEB_URL = "http://127.0.0.1:8000"
 # ============================================================
 
 logging.basicConfig(
@@ -64,7 +82,8 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 LAST_SIGNALS: dict[str, datetime] = {}
-PREV_PRICES: dict[str, float] = {}
+PRICE_HISTORY: dict[str, deque] = {}    # symbol -> deque[(ts, price)] — история для детектора пампа
+LAST_ANALYSIS: dict[str, float] = {}    # symbol -> ts последнего запуска анализа
 analysis_semaphore = asyncio.Semaphore(CONCURRENCY)
 BOT_RUNNING = True
 SESSION_START_TIME = datetime.now()
@@ -197,7 +216,7 @@ HTML_TEMPLATE = """
 <html>
 <head>
     <title>График {symbol}</title>
-    <script src="https://unpkg.com/lightweight-charts/dist/lightweight-charts.standalone.production.js"></script>
+    <script src="https://unpkg.com/lightweight-charts@4.2.3/dist/lightweight-charts.standalone.production.js"></script>
     <style>
         body {{ background: #131722; color: white; font-family: Arial; margin: 0; padding: 10px; }}
         #chart {{ width: 100%; height: 60vh; }}
@@ -246,6 +265,12 @@ async def get_chart(symbol: str, entry: float, tp1: float, tp2: float, tp3: floa
     return HTML_TEMPLATE.format(symbol=symbol, entry=entry, tp1=tp1, tp2=tp2, tp3=tp3, stop=stop, candles=json.dumps(candles))
 
 
+@app.get("/")
+async def health():
+    """Health-check для платформ деплоя: пингуется рутовый URL."""
+    return {"status": "ok"}
+
+
 # ============================================================
 # SMC СТРАТЕГИЯ
 # ============================================================
@@ -254,7 +279,9 @@ class FullSMCStrategy:
     def detect_liquidity_sweep(df: pd.DataFrame, is_up: bool) -> dict | None:
         if len(df) < SMC_LOOKBACK:
             return None
-        recent = df.iloc[-SMC_SWEEP_BARS:]
+        # Окно БЕЗ текущей свечи: иначе min/max включает её low/high
+        # и условие прокола (current < swing) никогда не выполнится
+        recent = df.iloc[-(SMC_SWEEP_BARS + 1):-1]
         current = df.iloc[-1]
         
         if is_up:
@@ -540,8 +567,9 @@ async def process_symbol(session: aiohttp.ClientSession, symbol: str, quick_chan
         )
         messages_to_send.append((smc_text, link))
 
-    # Индикаторы
-    ind_result = await check_indicator_strategy(df_5m, is_up)
+    # Индикаторы: проверяем только если SMC-сетап не найден,
+    # иначе сделка зарегистрируется дважды и сломает статистику (pending)
+    ind_result = None if smc_result else await check_indicator_strategy(df_5m, is_up)
     if ind_result:
         required_score = 5 if mtf_sync else 9
         if ind_result['score'] >= required_score:
@@ -587,6 +615,8 @@ async def cmd_start(message: types.Message):
     BOT_RUNNING = True
     SESSION_START_TIME = datetime.now()
     tracker.session_stats = {"total": 0, "win": 0, "loss": 0, "pending": 0, "total_pnl_r": 0.0}
+    # Сброс истории цен: первый тик после паузы не должен выглядеть пампом
+    reset_pump_detector()
     
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📊 Статистика", callback_data="stats")]
@@ -610,6 +640,56 @@ async def cmd_stop(message: types.Message):
 async def cb_stats(callback: CallbackQuery):
     await callback.message.answer(tracker.get_stats_text(), parse_mode=ParseMode.HTML)
     await callback.answer()
+
+
+# ============================================================
+# ДЕТЕКТОР ПАМПА (СКОЛЬЗЯЩЕЕ ОКНО)
+# ============================================================
+def reset_pump_detector():
+    """Сброс истории цен. Без него после реконнекта или паузы /start
+    гэп в цене даст ложный «памп» по всем сместившимся парам."""
+    PRICE_HISTORY.clear()
+    LAST_ANALYSIS.clear()
+
+
+def _reference_price(history: deque, now: float) -> float | None:
+    """Цена на начало окна пампа: последний тик старше PUMP_WINDOW_SEC секунд.
+    None — история ещё не набралась (сразу после старта/реконнекта)."""
+    cutoff = now - PUMP_WINDOW_SEC
+    ref = None
+    for ts, price in history:
+        if ts <= cutoff:
+            ref = price
+        else:
+            break
+    return ref
+
+
+def detect_pump(symbol: str, price: float, session: aiohttp.ClientSession):
+    """Сравнивает цену с ценой ~PUMP_WINDOW_SEC секунд назад (скользящее окно),
+    а не с предыдущим тиком — иначе плавный памп не заметен, а гэпы дают ложные срабатывания."""
+    now = time.time()
+    history = PRICE_HISTORY.setdefault(symbol, deque())
+    # Дискретизация ~1 тик/сек, чтобы история не разрасталась на ликвидных парах
+    if not history or now - history[-1][0] >= 1.0:
+        history.append((now, price))
+    # Подрезаем устаревшую историю
+    ttl_cutoff = now - PRICE_HISTORY_TTL_SEC
+    while history and history[0][0] < ttl_cutoff:
+        history.popleft()
+
+    # Пауза между запусками анализа одного символа: без неё памп
+    # плодит задачу анализа на каждом тике
+    if now - LAST_ANALYSIS.get(symbol, 0) < TRIGGER_COOLDOWN_SEC:
+        return
+
+    ref_price = _reference_price(history, now)
+    if ref_price is None or ref_price <= 0:
+        return
+    change = (price - ref_price) / ref_price
+    if abs(change) >= QUICK_THRESHOLD:
+        LAST_ANALYSIS[symbol] = now
+        asyncio.create_task(process_symbol(session, symbol, change))
 
 
 # ============================================================
@@ -648,30 +728,39 @@ async def websocket_listener(bot: Bot, session: aiohttp.ClientSession, symbols: 
                         if "dataType" in data and "@lastPrice" in data["dataType"]:
                             symbol = data["dataType"].split("@")[0]
                             new_price = float(data["data"]["c"])
-                            
+
                             tracker.update_price(symbol, new_price)
-                            
-                            # ИСПРАВЛЕН ОТСТУП ЗДЕСЬ:
-                            if symbol in PREV_PRICES and PREV_PRICES[symbol] > 0:
-                                change = (new_price - PREV_PRICES[symbol]) / PREV_PRICES[symbol]
-                                if abs(change) >= QUICK_THRESHOLD:
-                                    asyncio.create_task(process_symbol(session, symbol, change))
-                            
-                            PREV_PRICES[symbol] = new_price
+                            detect_pump(symbol, new_price, session)
                     except Exception:
                         pass
                         
         except (ConnectionClosed, OSError) as e:
             logger.warning(f"Связь потеряна. Переподключение...")
+            reset_pump_detector()
             await asyncio.sleep(3)
         except Exception as e:
             logger.error(f"Ошибка WebSocket: {e}")
+            reset_pump_detector()
             await asyncio.sleep(10)
 
 
 # ============================================================
 # ЗАПУСК
 # ============================================================
+async def keep_alive():
+    """Самопинг публичного URL: на бесплатных платформах (Render ~15 мин,
+    Hugging Face ~48 ч) без входящих запросов контейнер засыпает.
+    WEB_URL должен вести на публичный адрес, а не на 127.0.0.1."""
+    while True:
+        await asyncio.sleep(600)
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as s:
+                async with s.get(f"{WEB_URL}/") as r:
+                    logger.info(f"Keep-alive: HTTP {r.status}")
+        except Exception as e:
+            logger.warning(f"Keep-alive не прошёл: {e}")
+
+
 async def main() -> None:
     timeout = aiohttp.ClientTimeout(total=15)
     commands = [
@@ -686,13 +775,22 @@ async def main() -> None:
         if not initial_data:
             return
         symbols = list(initial_data.keys())
+        # Стартовая точка истории цен: детектор начнёт срабатывать
+        # через PUMP_WINDOW_SEC, когда наберётся полное окно наблюдения
+        now = time.time()
         for sym, info in initial_data.items():
-            PREV_PRICES[sym] = info["price"]
+            PRICE_HISTORY[sym] = deque([(now, info["price"])])
 
-        # Запуск Telegram-бота и веб-сервера
+        # Запуск Telegram-бота
         asyncio.create_task(dp.start_polling(bot))
-        asyncio.create_task(uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=8000)).serve())
-        logger.info(f"Веб-интерфейс доступен по адресу {WEB_URL}")
+
+        # Веб-сервер: порт из окружения (платформы передают свой), отключается через DISABLE_WEB
+        if not DISABLE_WEB:
+            asyncio.create_task(uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=PORT)).serve())
+            asyncio.create_task(keep_alive())
+            logger.info(f"Веб-интерфейс доступен по адресу {WEB_URL}")
+        else:
+            logger.info("Веб-интерфейс отключён (DISABLE_WEB)")
 
         # Запуск WebSocket
         await websocket_listener(bot, session, symbols)

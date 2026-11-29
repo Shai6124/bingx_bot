@@ -1,0 +1,9 @@
+.git
+.env
+stats.json
+signals.log
+__pycache__/
+*.pyc
+*.md
+Dockerfile
+.dockerignore
